@@ -1,6 +1,7 @@
 package com.nisovin.magicspells.spells.instant;
 
-import java.util.*;
+import java.util.Iterator;
+import java.util.Collection;
 
 import com.google.common.collect.Multimap;
 import com.google.common.collect.ArrayListMultimap;
@@ -11,7 +12,8 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.EventHandler;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.event.EventPriority;
-import org.bukkit.event.entity.EntityDamageEvent;
+
+import io.papermc.paper.event.entity.EntityLandEvent;
 
 import com.nisovin.magicspells.util.*;
 import com.nisovin.magicspells.Subspell;
@@ -60,12 +62,15 @@ public class LeapSpell extends InstantSpell {
 				"LeapSpell '" + internalName + "' has an invalid land-spell defined!",
 				true);
 
-		if (leapMonitor == null) leapMonitor = new LeapMonitor();
+		if (leapMonitor == null) {
+			leapMonitor = new LeapMonitor();
+			registerEvents(leapMonitor);
+		}
 	}
 
 	protected void turnOff() {
 		if (leapMonitor != null) {
-			leapMonitor.stop();
+			unregisterEvents(leapMonitor);
 			leapMonitor = null;
 		}
 	}
@@ -80,18 +85,19 @@ public class LeapSpell extends InstantSpell {
 		float upwardVelocity = this.upwardVelocity.get(data) / 10;
 		if (powerAffectsVelocity.get(data)) upwardVelocity *= data.power();
 
-		float rotation = this.rotation.get(data);
-
 		v.setY(0).normalize().multiply(forwardVelocity).setY(upwardVelocity);
+
+		float rotation = this.rotation.get(data);
 		if (rotation != 0) Util.rotateVector(v, rotation);
+
+		if (addVelocityInstead.get(data)) v = data.caster().getVelocity().add(v);
+		if (data.caster().isOnGround()) v.setY(Math.max(v.getY(), 0.01));
+
 		v = Util.makeFinite(v);
 
 		if (clientOnly.get(data) && data.caster() instanceof Player caster) {
 			MagicSpells.getVolatileCodeHandler().setClientVelocity(caster, v);
-		} else {
-			if (addVelocityInstead.get(data)) data.caster().setVelocity(data.caster().getVelocity().add(v));
-			else data.caster().setVelocity(v);
-		}
+		} else data.caster().setVelocity(v);
 
 		leapMonitor.add(new LeapData(this, data, cancelDamage.get(data)));
 
@@ -122,86 +128,24 @@ public class LeapSpell extends InstantSpell {
 		this.landSpell = landSpell;
 	}
 
-	private static class LeapMonitor implements Runnable, Listener {
+	private static class LeapMonitor implements Listener {
 
 		private final Multimap<LivingEntity, LeapData> jumping = ArrayListMultimap.create();
-		private final List<LeapData> queue = new ArrayList<>();
-
-		private boolean running = false;
-		private int taskId = -1;
 
 		public void add(LeapData data) {
-			queue.add(data);
-			start();
-		}
-
-		public void start() {
-			if (taskId != -1) return;
-
-			MagicSpells.registerEvents(this);
-			taskId = MagicSpells.scheduleRepeatingTask(this, 0, 1);
-		}
-
-		public void stop() {
-			if (taskId == -1) return;
-
-			EntityDamageEvent.getHandlerList().unregister(this);
-			MagicSpells.cancelTask(taskId);
-			taskId = -1;
-
-			jumping.clear();
-			queue.clear();
-		}
-
-		@Override
-		public void run() {
-			running = true;
-
-			Iterator<Map.Entry<LivingEntity, Collection<LeapData>>> it = jumping.asMap().entrySet().iterator();
-			while (it.hasNext()) {
-				Map.Entry<LivingEntity, Collection<LeapData>> entry = it.next();
-
-				LivingEntity caster = entry.getKey();
-				if (!caster.isValid()) {
-					it.remove();
-					continue;
-				}
-
-				if (!caster.isOnGround()) continue;
-
-				Collection<LeapData> leapData = entry.getValue();
-				for (LeapData data : leapData) {
-					if (data.leapSpell.landSpell != null) data.leapSpell.landSpell.subcast(data.spellData);
-					data.leapSpell.playSpellEffects(EffectPosition.TARGET, caster.getLocation(), data.spellData);
-				}
-
-				it.remove();
-			}
-
-			running = false;
-
-			for (LeapData data : queue) jumping.put(data.spellData.caster(), data);
-			queue.clear();
-
-			if (jumping.isEmpty()) stop();
+			jumping.put(data.spellData().caster(), data);
 		}
 
 		@EventHandler(priority = EventPriority.LOWEST)
-		public void onFall(EntityDamageEvent event) {
-			if (event.getCause() != EntityDamageEvent.DamageCause.FALL) return;
+		public void onLand(EntityLandEvent event) {
 			if (!(event.getEntity() instanceof LivingEntity caster) || !caster.isOnGround()) return;
 
-			Collection<LeapData> jumpingData = jumping.get(caster);
-			Iterator<LeapData> it = jumpingData.iterator();
-
+			Iterator<LeapData> it = jumping.get(caster).iterator();
 			while (it.hasNext()) {
 				LeapData data = it.next();
 				if (data.cancelDamage) {
 					event.setCancelled(true);
-					if (running) return;
 				}
-
-				if (running) continue;
 
 				if (data.leapSpell.landSpell != null) data.leapSpell.landSpell.subcast(data.spellData);
 				data.leapSpell.playSpellEffects(EffectPosition.TARGET, caster.getLocation(), data.spellData);
